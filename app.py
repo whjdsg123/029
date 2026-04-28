@@ -3,6 +3,7 @@ from flask_cors import CORS
 from datetime import datetime, timedelta
 from functools import wraps
 import jwt
+import logging
 
 from config import Config
 from models import db, User
@@ -22,13 +23,34 @@ from notification_service import (
     MessageService, EmailService, PendingTaskService, NotificationScheduler
 )
 
+from scheduler import AutomationScheduler, automation_scheduler
+from weather_service import WeatherService
+from auto_freeze_service import AutoFreezeService
+from trajectory_sync_service import TrajectorySyncService
+
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
 
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
     
+    app.config['SCHEDULER_ENABLED'] = True
+    app.config['SCHEDULER_API_ENABLED'] = True
+    
     db.init_app(app)
     CORS(app)
+    
+    with app.app_context():
+        db.create_all()
+    
+    try:
+        AutomationScheduler.init_app(app)
+        logger.info("Automation scheduler initialized successfully")
+    except Exception as e:
+        logger.error(f"Failed to initialize scheduler: {e}")
     
     def token_required(f):
         @wraps(f)
@@ -68,7 +90,11 @@ def create_app(config_class=Config):
     
     @app.route('/api/health', methods=['GET'])
     def health_check():
-        return jsonify({'status': 'ok', 'timestamp': datetime.utcnow().isoformat()})
+        return jsonify({
+            'status': 'ok',
+            'timestamp': datetime.utcnow().isoformat(),
+            'scheduler_running': AutomationScheduler._scheduler is not None and AutomationScheduler._scheduler.running if AutomationScheduler._scheduler else False,
+        })
     
     @app.route('/api/auth/register', methods=['POST'])
     def register():
@@ -251,6 +277,51 @@ def create_app(config_class=Config):
             'available_quantity': available
         })
     
+    @app.route('/api/auto-freeze/next-week', methods=['POST'])
+    @token_required
+    @admin_required
+    def trigger_auto_freeze():
+        data = request.get_json() or {}
+        agency_ids = data.get('agency_ids')
+        use_usage_based = data.get('use_usage_based', True)
+        
+        result = AutoFreezeService.auto_freeze_for_next_week(
+            agency_ids=agency_ids,
+            use_usage_based=use_usage_based,
+        )
+        
+        return jsonify({
+            'success': True,
+            **result
+        })
+    
+    @app.route('/api/auto-freeze/agency/<int:agency_id>', methods=['POST'])
+    @token_required
+    @admin_required
+    def freeze_for_agency(agency_id):
+        data = request.get_json() or {}
+        
+        valid_from = datetime.fromisoformat(data['valid_from']) if data.get('valid_from') else None
+        valid_to = datetime.fromisoformat(data['valid_to']) if data.get('valid_to') else None
+        
+        result = AutoFreezeService.auto_freeze_for_agency(
+            agency_id=agency_id,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            use_usage_based=data.get('use_usage_based', True),
+            custom_quotas=data.get('custom_quotas'),
+        )
+        
+        return jsonify(result)
+    
+    @app.route('/api/auto-freeze/statistics', methods=['GET'])
+    @token_required
+    @admin_required
+    def get_auto_freeze_stats():
+        agency_id = request.args.get('agency_id', type=int)
+        stats = AutoFreezeService.get_auto_freeze_statistics(agency_id=agency_id)
+        return jsonify(stats)
+    
     @app.route('/api/tickets/issue-individual', methods=['POST'])
     @token_required
     def issue_individual_ticket():
@@ -264,6 +335,10 @@ def create_app(config_class=Config):
                 tourist_phone=data.get('tourist_phone'),
                 booker_id=g.current_user.id,
             )
+            
+            if g.current_user.email:
+                EmailService.send_ticket_email(ticket, g.current_user.email)
+            
             return jsonify({
                 'success': True,
                 'message': '门票发售成功',
@@ -305,6 +380,8 @@ def create_app(config_class=Config):
     @app.route('/api/tickets/<string:ticket_no>/checkin', methods=['POST'])
     @token_required
     def checkin_ticket(ticket_no):
+        data = request.get_json() or {}
+        
         result = TicketIssuanceService.checkin_ticket(ticket_no)
         
         if result['success']:
@@ -312,16 +389,51 @@ def create_app(config_class=Config):
             ticket = TicketIssuanceService.get_ticket_by_no(ticket_no)
             if ticket:
                 try:
-                    spot_id = request.json.get('spot_id') if request.is_json else None
-                    TouristTrajectoryService.record_trajectory(
-                        tourist_id=tourist_id,
-                        ticket_id=ticket.id,
-                        latitude=request.json.get('latitude') if request.is_json else None,
-                        longitude=request.json.get('longitude') if request.is_json else None,
-                        spot_id=spot_id,
-                    )
-                except:
-                    pass
+                    latitude = data.get('latitude')
+                    longitude = data.get('longitude')
+                    spot_id = data.get('spot_id')
+                    
+                    if latitude and longitude:
+                        TrajectorySyncService.record_trajectory_with_ticket_sync(
+                            ticket_no=ticket_no,
+                            latitude=latitude,
+                            longitude=longitude,
+                            spot_id=spot_id,
+                            source='manual_checkin',
+                        )
+                except Exception as e:
+                    logger.warning(f"轨迹记录失败: {e}")
+        
+        return jsonify(result)
+    
+    @app.route('/api/trajectories/gate-scan', methods=['POST'])
+    def gate_scan_trajectory():
+        data = request.get_json()
+        
+        if not data or not data.get('ticket_no'):
+            return jsonify({'success': False, 'message': '缺少必要参数'}), 400
+        
+        result = TrajectorySyncService.record_trajectory_with_ticket_sync(
+            ticket_no=data['ticket_no'],
+            latitude=data.get('latitude', 0.0),
+            longitude=data.get('longitude', 0.0),
+            spot_id=data.get('spot_id'),
+            accuracy=data.get('accuracy'),
+            source=data.get('source', 'gate_device'),
+        )
+        
+        return jsonify(result)
+    
+    @app.route('/api/trajectories/batch-gate-scan', methods=['POST'])
+    def batch_gate_scan():
+        data = request.get_json()
+        
+        if not data or not data.get('trajectories'):
+            return jsonify({'success': False, 'message': '缺少轨迹数据'}), 400
+        
+        result = TrajectorySyncService.batch_process_gate_trajectories(
+            data['trajectories']
+        )
         
         return jsonify(result)
     
@@ -378,6 +490,11 @@ def create_app(config_class=Config):
             'alerts': alerts
         })
     
+    @app.route('/api/visitors/real-time-distribution', methods=['GET'])
+    def get_real_time_visitor_distribution():
+        distribution = TrajectorySyncService.get_real_time_visitor_distribution()
+        return jsonify(distribution)
+    
     @app.route('/api/trajectories', methods=['POST'])
     @token_required
     def record_trajectory():
@@ -417,6 +534,18 @@ def create_app(config_class=Config):
             'success': True,
             'trajectories': trajectories
         })
+    
+    @app.route('/api/trajectories/ticket/<int:ticket_id>/route', methods=['GET'])
+    @token_required
+    def get_ticket_route(ticket_id):
+        analysis = TrajectorySyncService.analyze_tourist_route_from_trajectories(ticket_id)
+        return jsonify(analysis)
+    
+    @app.route('/api/trajectories/ticket/<int:ticket_id>/stay-duration', methods=['GET'])
+    @token_required
+    def get_ticket_stay_duration(ticket_id):
+        result = TrajectorySyncService.get_tourist_stay_duration(ticket_id)
+        return jsonify(result)
     
     @app.route('/api/guides', methods=['GET'])
     def get_guides():
@@ -498,6 +627,36 @@ def create_app(config_class=Config):
                 )
         
         return jsonify(result)
+    
+    @app.route('/api/guide-achievements/<int:achievement_id>/check-plagiarism', methods=['POST'])
+    @token_required
+    def check_plagiarism(achievement_id):
+        achievement = GuideAchievementService.get_achievement_by_id(achievement_id)
+        if not achievement:
+            return jsonify({'success': False, 'message': '成果不存在'}), 404
+        
+        guide = GuideService.get_guide_by_user_id(g.current_user.id)
+        if not guide or achievement.guide_id != guide.id:
+            return jsonify({'success': False, 'message': '权限不足'}), 403
+        
+        exact_duplicate = PlagiarismChecker.check_exact_duplicate(
+            achievement.content_hash,
+            exclude_achievement_id=achievement_id,
+        )
+        
+        similar_achievements = PlagiarismChecker.find_similar_achievements(
+            achievement.content,
+            threshold=0.85,
+            exclude_achievement_id=achievement_id,
+        )
+        
+        return jsonify({
+            'success': True,
+            'has_exact_duplicate': exact_duplicate is not None,
+            'exact_duplicate_of': exact_duplicate.id if exact_duplicate else None,
+            'similar_count': len(similar_achievements),
+            'similar_achievements': similar_achievements[:10],
+        })
     
     @app.route('/api/guide-achievements/pending-audit', methods=['GET'])
     @token_required
@@ -660,6 +819,43 @@ def create_app(config_class=Config):
         )
         return jsonify(result)
     
+    @app.route('/api/boarding/<int:reservation_id>/trajectory', methods=['POST'])
+    @token_required
+    def update_boarding_trajectory(reservation_id):
+        data = request.get_json()
+        
+        if not data or 'latitude' not in data or 'longitude' not in data:
+            return jsonify({'success': False, 'message': '缺少坐标参数'}), 400
+        
+        result = BoardingService.update_trajectory(
+            reservation_id=reservation_id,
+            latitude=data['latitude'],
+            longitude=data['longitude'],
+        )
+        return jsonify(result)
+    
+    @app.route('/api/weather/current', methods=['GET'])
+    def get_current_weather():
+        weather = WeatherService.get_current_weather()
+        return jsonify(weather)
+    
+    @app.route('/api/weather/refresh', methods=['POST'])
+    @token_required
+    @admin_required
+    def refresh_weather():
+        weather = WeatherService.fetch_weather_data()
+        return jsonify({
+            'success': True,
+            'weather': weather
+        })
+    
+    @app.route('/api/weather/send-alerts', methods=['POST'])
+    @token_required
+    @admin_required
+    def trigger_weather_alerts():
+        result = WeatherService.check_and_send_alerts()
+        return jsonify(result)
+    
     @app.route('/api/messages', methods=['GET'])
     @token_required
     def get_messages():
@@ -738,6 +934,50 @@ def create_app(config_class=Config):
         PendingTaskService.complete_task(task_id, data.get('comment') if data else None)
         return jsonify({'success': True, 'message': '任务已完成'})
     
+    @app.route('/api/scheduler/tasks', methods=['GET'])
+    @token_required
+    @admin_required
+    def get_scheduler_tasks():
+        tasks = AutomationScheduler.get_all_tasks()
+        return jsonify(tasks)
+    
+    @app.route('/api/scheduler/tasks/<string:task_id>/run', methods=['POST'])
+    @token_required
+    @admin_required
+    def run_scheduler_task(task_id):
+        result = AutomationScheduler.run_task_now(task_id)
+        return jsonify(result)
+    
+    @app.route('/api/scheduler/tasks/<string:task_id>/toggle', methods=['POST'])
+    @token_required
+    @admin_required
+    def toggle_scheduler_task(task_id):
+        data = request.get_json() or {}
+        enabled = data.get('enabled', True)
+        
+        success = AutomationScheduler.toggle_task(task_id, enabled)
+        if not success:
+            return jsonify({'success': False, 'message': '任务不存在'}), 404
+        
+        return jsonify({
+            'success': True,
+            'task_id': task_id,
+            'enabled': enabled
+        })
+    
+    @app.route('/api/scheduler/history', methods=['GET'])
+    @token_required
+    @admin_required
+    def get_scheduler_history():
+        task_id = request.args.get('task_id')
+        limit = request.args.get('limit', 100, type=int)
+        
+        history = AutomationScheduler.get_task_history(task_id, limit)
+        return jsonify({
+            'success': True,
+            'history': history
+        })
+    
     @app.route('/api/notifications/run-checks', methods=['POST'])
     @token_required
     @admin_required
@@ -782,9 +1022,6 @@ def create_app(config_class=Config):
 
 
 app = create_app()
-
-with app.app_context():
-    db.create_all()
 
 if __name__ == '__main__':
     app.run(debug=True, host='0.0.0.0', port=5000)
